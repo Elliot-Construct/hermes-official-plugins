@@ -26,7 +26,7 @@ def test_register_hands_core_both_backends_and_the_cli_command():
             return lambda *a, **k: None
 
     advanced_delegation_plugin.register(Ctx())
-    assert sorted(p.name for p in registered) == ["model_map", "profile_routes"]
+    assert sorted(p.name for p in registered) == ["fleet_map", "model_map", "profile_routes"]
     assert set(cli_commands) == {"delegation"}
     assert set(slash_commands) == {"delegation"}
 

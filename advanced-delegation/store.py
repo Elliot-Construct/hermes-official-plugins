@@ -16,11 +16,13 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 #: ``delegation.backend`` value -> the name users see.
-MODES: dict[str, str] = {"default": "Default", "model_map": "Model routes", "profile_routes": "Profile routes"}
+MODES: dict[str, str] = {"default": "Default", "model_map": "Model routes", "profile_routes": "Profile routes",
+                         "fleet_map": "Unified Fleet Routes"}
 MODE_BLURBS: dict[str, str] = {
     "default": "every subagent uses delegation.model / delegation.provider (else your main model)",
     "model_map": "the agent picks a named model route for each subagent",
     "profile_routes": "the agent runs a subagent as one of your Hermes profiles",
+    "fleet_map": "one named destination list: models, local profiles and experimental remote peers",
 }
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 #: Route keys the editor writes, in the order they are saved.
@@ -57,12 +59,12 @@ def _text(value: Any) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
-def routes(section: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return _entries(_block(section, "model_map"), "options")
+def routes(section: Mapping[str, Any], mode: str = "model_map") -> list[dict[str, Any]]:
+    return _entries(_block(section, mode), "options")
 
 
-def route_default(section: Mapping[str, Any]) -> str:
-    return _text(_block(section, "model_map").get("default"))
+def route_default(section: Mapping[str, Any], mode: str = "model_map") -> str:
+    return _text(_block(section, mode).get("default"))
 
 
 def listed_profiles(section: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -127,8 +129,10 @@ def _save_list(mode: str, key: str, entries: list[dict[str, Any]], default: str)
     _write(mutate)
 
 
-def save_routes(options: list[dict[str, Any]], default: str = "") -> None:
-    _save_list("model_map", "options", options, default)
+def save_routes(options: list[dict[str, Any]], default: str = "", mode: str = "model_map") -> None:
+    if mode not in ("model_map", "fleet_map"):
+        raise ValueError("Unknown route editor mode")
+    _save_list(mode, "options", options, default)
 
 
 def save_profiles(entries: list[dict[str, Any]], default: str = "") -> None:
@@ -248,6 +252,59 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
     daybreak = "" if problems else _daybreak_problem(route) if runtime else _daybreak_shape_problem(route)
     if daybreak:
         problems.append(daybreak)
+    return problems
+
+
+# --- unified fleet validation ---------------------------------------------------------------
+
+FLEET_ROUTE_KEYS = ROUTE_KEYS + ("profile", "peer", "trusted_leaf")
+
+
+def is_profile_destination(route: Mapping[str, Any]) -> bool:
+    return any(key in route for key in ("profile", "peer", "trusted_leaf"))
+
+
+def fleet_destination_problem(route: Mapping[str, Any]) -> str:
+    """Pure shape check for the session-pinned destination map; no discovery or credential reads."""
+    if not is_profile_destination(route):
+        return ""
+    profile = route.get("profile")
+    if not isinstance(profile, str) or not _NAME_RE.fullmatch(profile):
+        return "A profile route needs a canonical profile name."
+    peer = route.get("peer")
+    if "peer" in route:
+        if not isinstance(peer, str) or not _NAME_RE.fullmatch(peer):
+            return "A remote route needs a registered peer name."
+        if profile.lower() == "hermes":
+            return "Use the explicit canonical remote profile name rather than the hermes alias."
+        if route.get("trusted_leaf") is not True:
+            return "Remote execution requires explicit trusted_leaf: true for a dedicated restricted worker."
+    elif "trusted_leaf" in route:
+        return "trusted_leaf applies only to remote peer destinations."
+    allowed = {"name", "description", "profile"}
+    if peer:
+        allowed.update(("peer", "trusted_leaf"))
+    if set(route) - allowed:
+        return "A profile route cannot contain model, endpoint, credential, fallback or override fields."
+    return ""
+
+
+def validate_fleet_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not is_profile_destination(route):
+        problems = validate_route(route, others)
+    else:
+        problems = []
+        name = route.get("name")
+        if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+            problems.append("A route needs a short name (letters, digits, '.', '_' or '-').")
+        elif name in {_text(o.get("name")) for o in others}:
+            problems.append(f"Another route is already named {name!r}.")
+        problem = fleet_destination_problem(route)
+        if problem:
+            problems.append(problem)
+    description = _text(route.get("description"))
+    if not description or len(description) > 240:
+        problems.append("A fleet route needs a capability description of 1 to 240 characters.")
     return problems
 
 
@@ -436,6 +493,9 @@ def delete_preset(name: str) -> None:
 
 def route_summary(route: Mapping[str, Any]) -> str:
     """``provider · model [· reasoning X] [· tier]`` for one route."""
+    if is_profile_destination(route):
+        profile, peer = _text(route.get("profile")), _text(route.get("peer"))
+        return f"remote: {peer}/{profile} (experimental)" if peer else f"profile: {profile}"
     where = _text(route.get("provider")) or _text(route.get("base_url"))
     parts = [where, _text(route.get("model"))]
     if _text(route.get("reasoning_effort")):
@@ -455,12 +515,12 @@ def describe(section: Mapping[str, Any]) -> str:
     """The ``--show`` text: the mode and what it routes."""
     mode = current_mode(section)
     lines = [f"Delegation mode: {mode_label(mode)} (delegation.backend: {mode})"]
-    if mode == "model_map":
-        active = active_preset(section)
+    if mode in ("model_map", "fleet_map"):
+        active = active_preset(section) if mode == "model_map" else ""
         if active:
             lines.append(f"  Active preset: {active}")
-        options, default = routes(section), route_default(section)
-        lines.append(f"  Model routes ({len(options)}){f', default: {default}' if default else ''}:")
+        options, default = routes(section, mode), route_default(section, mode)
+        lines.append(f"  {mode_label(mode)} ({len(options)}){f', default: {default}' if default else ''}:")
         width = max((len(_text(o.get('name'))) for o in options), default=0)
         for option in options:
             name = _text(option.get("name"))

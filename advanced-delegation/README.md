@@ -308,3 +308,8 @@ manifest-selected bundle and verifies hidden-page registration, including reject
 
 Tests that need the core seam skip themselves on a core without `agent.delegation_provider`; the
 old-core test always runs.
+
+
+## Experimental Unified Fleet Routes
+
+This fork includes an opt-in mixed model, local-profile and remote-peer backend. See [FLEET_DELEGATION.md](FLEET_DELEGATION.md) for setup, design, limitations and release gates. Existing modes remain unchanged.

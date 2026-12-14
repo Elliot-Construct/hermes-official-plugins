@@ -38,8 +38,10 @@ _ALIASES = {
     "routes": "model_map", "model": "model_map",
     "profile_routes": "profile_routes", "3": "profile_routes", "profiles": "profile_routes",
     "profile": "profile_routes",
+    "fleet_map": "fleet_map", "4": "fleet_map", "fleet": "fleet_map",
+    "unified_fleet_routes": "fleet_map",
 }
-USAGE = "/delegation [default | model_map | profile_routes] [--now]"
+USAGE = "/delegation [default | model_map | profile_routes | fleet_map] [--now]"
 AskChoice = Callable[[str, list], Optional[str]]
 _WHEN = [{"value": "next", "label": "Next session (recommended)",
           "description": "Saved now; /new starts a chat that uses it. This chat keeps its prompt cache."},
@@ -78,6 +80,9 @@ def _ready(mode: str, section: Mapping[str, Any]) -> list[str]:
     if mode == "model_map":
         from .model_map import configured_options
         return list(configured_options(_settings(section, mode)))
+    if mode == "fleet_map":
+        from .fleet_map import configured_options
+        return list(configured_options(_settings(section, mode)))
     if mode == "profile_routes":
         from .profile_routes import configured_profiles
         return [name for name, _ in configured_profiles(_settings(section, mode))]
@@ -85,7 +90,7 @@ def _ready(mode: str, section: Mapping[str, Any]) -> list[str]:
 
 
 def _mode_default(mode: str, section: Mapping[str, Any]) -> str:
-    default = store.route_default(section) if mode == "model_map" else store.profile_default(section)
+    default = store.route_default(section, mode) if mode in ("model_map", "fleet_map") else store.profile_default(section)
     return default if default in _ready(mode, section) else ""
 
 
@@ -98,7 +103,7 @@ def _detail(mode: str, section: Mapping[str, Any]) -> str:
         return "nothing set up yet (`hermes delegation config`)"
     default = _mode_default(mode, section)
     shown = ", ".join(f"{n} (default)" if n == default else n for n in names)
-    noun = "route" if mode == "model_map" else "profile"
+    noun = "route" if mode in ("model_map", "fleet_map") else "profile"
     return f"{len(names)} {noun}{'s' * (len(names) != 1)}: {shown}"
 
 

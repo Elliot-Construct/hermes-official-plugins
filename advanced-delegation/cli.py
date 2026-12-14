@@ -23,7 +23,7 @@ from . import store
 
 _NO_TTY = ("`hermes delegation config` needs an interactive terminal to edit routes.\n"
            "Print the current setup with `hermes delegation config --show`, or set keys directly with\n"
-           "`hermes config set delegation.backend default|model_map|profile_routes`.")
+           "`hermes config set delegation.backend default|model_map|profile_routes|fleet_map`.")
 _TIERS = (("fast", "priority"), ("ultrafast", "ultrafast"))  # word users write -> tier core checks
 
 
@@ -36,7 +36,7 @@ def setup_parser(parser) -> None:
     sub = parser.add_subparsers(dest="delegation_command", metavar="<command>")
     config = sub.add_parser(
         "config", help="Pick the delegation mode and edit its routes",
-        description="Pick how delegate_task routes subagents (Default, Model routes, Profile routes) "
+        description="Pick how delegate_task routes subagents (Default, Model routes, Profile routes, Unified Fleet Routes) "
                     "and edit the routes. Changes apply to new sessions.")
     config.add_argument("--show", action="store_true", help="Print the current mode and routes, then exit")
     preset = sub.add_parser("preset", help="Manage named model-route presets")
@@ -141,14 +141,15 @@ def run() -> None:
     if idx < 0:
         print("No change.")
         return
-    {"default": _use_default, "model_map": _model_routes, "profile_routes": _profile_routes}[modes[idx]]()
+    {"default": _use_default, "model_map": _model_routes, "profile_routes": _profile_routes,
+     "fleet_map": lambda: _model_routes("fleet_map")}[modes[idx]]()
 
 
 def _mode_context(section: Mapping[str, Any]) -> str:
     mode = store.current_mode(section)
     detail = ""
-    if mode == "model_map":
-        n, default = len(store.routes(section)), store.route_default(section)
+    if mode in ("model_map", "fleet_map"):
+        n, default = len(store.routes(section, mode)), store.route_default(section, mode)
         detail = f" · {n} route{'s' * (n != 1)}{f', default {default}' if default else ''}"
     elif mode == "profile_routes":
         n, default = len(store.listed_profiles(section)), store.profile_default(section)
@@ -173,34 +174,37 @@ def _route_row(route: Mapping[str, Any], default: str, width: int, desc_width: i
             (f"  {store.route_summary(route)}", "dim"), *([("  ★ default", "yellow")] if name == default else [])]
 
 
-def _model_routes() -> None:
+def _model_routes(mode: str = "model_map") -> None:
+    fleet = mode == "fleet_map"
+    label = store.mode_label(mode)
     while True:
         section = store.delegation_section()
-        options, default = store.routes(section), store.route_default(section)
+        options, default = store.routes(section, mode), store.route_default(section, mode)
         width = max((len(_text(o.get("name"))) for o in options), default=4)
         desc_width = min(60, max((len(_text(o.get("description"))) for o in options), default=0))
         rows = [_route_row(o, default, width, desc_width) for o in options] + [
-            "+ Add a route", "Done: use Model routes"]
-        idx = _radio("Model routes: the agent picks one per subagent", rows, description=(
-            "  Each route: a name and a one-line description the agent reads, plus the provider/model\n"
-            "  it runs on. Enter on a route to edit, delete or make it the default.\n"))
+            "+ Add a route", f"Done: use {label}"]
+        destination_help = "model, local profile or trusted remote profile" if fleet else "provider/model"
+        idx = _radio(f"{label}: the agent picks one per subagent", rows, description=(
+            f"  Each route: a name and a one-line description, plus the {destination_help}.\n"
+            "  Enter on a route to edit, delete or make it the default.\n"))
         if idx < 0:
             print("Route changes are saved; the delegation mode is unchanged.")
             return
         if idx == len(options) + 1:
-            if _finish_model_routes(options, default):
+            if _finish_model_routes(options, default, mode):
                 return
             continue
         if idx == len(options):
-            route = _edit_route({}, options)
+            route = _edit_route({}, options, fleet=fleet)
             if route is not None:
-                store.save_routes([*options, route], default)
+                store.save_routes([*options, route], default, mode)
                 print(f"Saved route '{route['name']}'.")
             continue
-        _route_actions(options, default, idx)
+        _route_actions(options, default, idx, mode)
 
 
-def _route_actions(options: list[dict[str, Any]], default: str, idx: int) -> None:
+def _route_actions(options: list[dict[str, Any]], default: str, idx: int, mode: str = "model_map") -> None:
     from hermes_cli.curses_ui import curses_single_select
     route = options[idx]
     name = _text(route.get("name"))
@@ -209,25 +213,25 @@ def _route_actions(options: list[dict[str, Any]], default: str, idx: int) -> Non
         "Edit", "Stop using it as the default" if is_default else "Make it the default", "Delete"],
         cancel_label="Back")
     if choice == 0:
-        edited = _edit_route(route, options[:idx] + options[idx + 1:])
+        edited = _edit_route(route, options[:idx] + options[idx + 1:], fleet=mode == "fleet_map")
         if edited is not None:
             store.save_routes([*options[:idx], edited, *options[idx + 1:]],
-                              edited["name"] if is_default else default)
+                              edited["name"] if is_default else default, mode)
             print(f"Saved route '{edited['name']}'.")
     elif choice == 1:
-        store.save_routes(options, "" if is_default else name)
+        store.save_routes(options, "" if is_default else name, mode)
     elif choice == 2:
-        store.save_routes(options[:idx] + options[idx + 1:], "" if is_default else default)
+        store.save_routes(options[:idx] + options[idx + 1:], "" if is_default else default, mode)
         print(f"Deleted route '{name}'.")
 
 
 _NO_DEFAULT_ROUTE = "No default — unrouted tasks use the main agent's model"
 
 
-def _finish_model_routes(options: list[dict[str, Any]], default: str) -> bool:
+def _finish_model_routes(options: list[dict[str, Any]], default: str, mode: str = "model_map") -> bool:
     """Switch to Model routes; False sends the user back to the routes list (default question cancelled)."""
     if not options:
-        print("No routes yet, so Model routes would give the agent nothing to pick. The mode is unchanged.")
+        print(f"No routes yet, so {store.mode_label(mode)} would give the agent nothing to pick. The mode is unchanged.")
         return True
     names = [_text(o.get("name")) for o in options]
     if default not in names:
@@ -236,10 +240,10 @@ def _finish_model_routes(options: list[dict[str, Any]], default: str) -> bool:
         if idx < 0:
             return False
         default = names[idx] if idx < len(names) else ""
-        store.save_routes(options, default)
-    store.set_mode("model_map")
+        store.save_routes(options, default, mode)
+    store.set_mode(mode)
     shown = ", ".join(n + (" (default)" if n == default else "") for n in names)
-    print(f"Delegation mode: Model routes ({shown}{'' if default else '; no default'}). delegation.model / "
+    print(f"Delegation mode: {store.mode_label(mode)} ({shown}{'' if default else '; no default'}). delegation.model / "
           "delegation.provider are inactive in this mode. New sessions pick this up; switch modes in a chat "
           "with /delegation.")
     return True
@@ -258,28 +262,32 @@ def _ask_name(current: str, others: list[dict[str, Any]]) -> str:
             print(f"  ✗ {problem}")
 
 
-def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]], *, fleet: bool = False) -> Optional[dict[str, Any]]:
     """Ask for each field (current values as defaults); the validated route, or None when cancelled."""
     name = _ask_name(_text(existing.get("name")), others)
     description = _ask("Description (one line the agent reads)", _text(existing.get("description"))) if name else ""
     if not name or not description:
         print("Route not saved.")
         return None
-    where = _pick_where(existing)
+    where = _pick_where(existing, fleet=fleet)
     if where is None:
         print("Route not saved.")
         return None
     route = {"name": name, "description": description, **where}
-    # Keys this editor does not ask about (fallback_providers, ...) survive an edit of the same endpoint.
-    same_endpoint = where.get("provider", "") == _text(existing.get("provider")) and \
-        where.get("base_url", "") == _text(existing.get("base_url"))
-    for key, value in existing.items():
-        if key not in route and key not in store.ROUTE_KEYS and (same_endpoint or key == "fallback_providers"):
-            route[key] = value
-    _pick_effort(route, _text(existing.get("reasoning_effort")))
-    _pick_tier(route, _text(existing.get("service_tier")))
-    _pick_daybreak(route, existing.get("daybreak") is True)
-    problems = store.validate_route(route, others)
+    # Profile destinations own their runtime. Conversions must discard old credentials and
+    # overrides; only a model-to-model edit may keep compatible endpoint settings.
+    if not store.is_profile_destination(where):
+        previous = {} if store.is_profile_destination(existing) else existing
+        same_endpoint = where.get("provider", "") == _text(previous.get("provider")) and \
+            where.get("base_url", "") == _text(previous.get("base_url"))
+        keys = store.FLEET_ROUTE_KEYS if fleet else store.ROUTE_KEYS
+        for key, value in previous.items():
+            if key not in route and key not in keys and (same_endpoint or key == "fallback_providers"):
+                route[key] = value
+        _pick_effort(route, _text(previous.get("reasoning_effort")))
+        _pick_tier(route, _text(previous.get("service_tier")))
+        _pick_daybreak(route, previous.get("daybreak") is True)
+    problems = (store.validate_fleet_route if fleet else store.validate_route)(route, others)
     if problems:
         for problem in problems:
             print(f"  ✗ {problem}")
@@ -288,7 +296,7 @@ def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]]) -> Op
     return route
 
 
-def _pick_where(existing: Mapping[str, Any]) -> Optional[dict[str, str]]:
+def _pick_where(existing: Mapping[str, Any], *, fleet: bool = False) -> Optional[dict[str, Any]]:
     """Provider + model the way ``hermes model`` picks them; ``{provider, model}`` or ``{base_url, model}``."""
     from hermes_cli.inventory import build_aux_picker_rows, format_aux_picker_entries
     current_provider, current_url = _text(existing.get("provider")), _text(existing.get("base_url"))
@@ -301,20 +309,80 @@ def _pick_where(existing: Mapping[str, Any]) -> Optional[dict[str, str]]:
         rows = []
     entries = format_aux_picker_entries(rows, current_provider=current_provider, current_base_url=current_url)
     entries.append(("__custom__", "Custom endpoint (direct URL)" + ("  ← current" if current_url else ""), []))
+    if fleet:
+        entries.extend([
+            ("__profile__", "Local Hermes profile (own runtime)", []),
+            ("__remote__", "Remote Hermes profile (experimental, trusted leaf)", []),
+        ])
     slugs = [slug for slug, _, _ in entries]
-    selected = slugs.index(current_provider) if current_provider in slugs else (
-        len(entries) - 1 if current_url else 0)
-    idx = _radio("Provider for this route:", [label for _, label, _ in entries], selected=selected, searchable=True,
-                 description="  Providers with credentials on this profile. Set up another with `hermes model`.\n")
+    if fleet and existing.get("peer"):
+        selected = slugs.index("__remote__")
+    elif fleet and existing.get("profile"):
+        selected = slugs.index("__profile__")
+    elif current_provider in slugs:
+        selected = slugs.index(current_provider)
+    else:
+        selected = slugs.index("__custom__") if current_url else 0
+    idx = _radio("Destination for this route:" if fleet else "Provider for this route:",
+                 [label for _, label, _ in entries], selected=selected, searchable=True,
+                 description="  Choose the execution destination. Set up model providers with hermes model.\n")
     if idx < 0:
         return None
     slug, _, models = entries[idx]
+    if slug == "__profile__":
+        return _pick_fleet_profile(existing)
+    if slug == "__remote__":
+        return _pick_fleet_peer(existing)
     if slug == "__custom__":
         url = _ask("Base URL (OpenAI-compatible, e.g. http://localhost:8080/v1)", current_url)
         model = _ask("Model", current_model) if url else ""
         return {"base_url": url, "model": model} if url and model else None
     model = _pick_model(slug, models, current_model if slug == current_provider else "")
     return {"provider": slug, "model": model} if model else None
+
+
+def _pick_fleet_profile(existing: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    from hermes_cli.profiles import get_active_profile_name, list_profile_names
+    current = _text(existing.get("profile")) if not existing.get("peer") else ""
+    names = [name for name in list_profile_names() if name != get_active_profile_name()]
+    if not names:
+        print("No other local profiles. Create one with hermes profile create.")
+        return None
+    # Never silently replace an unavailable existing destination.
+    if current and current not in names:
+        print(f"Current profile {current!r} is unavailable; route unchanged.")
+        return None
+    idx = _radio("Local Hermes profile:", names, selected=names.index(current) if current in names else 0)
+    return {"profile": names[idx]} if idx >= 0 else None
+
+
+def _pick_fleet_peer(existing: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    from hermes_cli.config import load_config_readonly
+    config = load_config_readonly() or {}
+    peers = config.get("bot_peers")
+    peers = sorted(peers) if isinstance(peers, dict) else []
+    if not peers:
+        print("No registered peers. Register the target profile key with hermes peer add first.")
+        return None
+    old = _text(existing.get("peer"))
+    if old and old not in peers:
+        print(f"Current peer {old!r} is unavailable; route unchanged.")
+        return None
+    idx = _radio("Registered peer (credential must belong to the target profile):", peers,
+                 selected=peers.index(old) if old in peers else 0)
+    if idx < 0:
+        return None
+    peer = peers[idx]
+    profile = _ask("Canonical remote profile name", _text(existing.get("profile")) if peer == old else "")
+    if not profile:
+        return None
+    if peer != old or profile != existing.get("profile") or existing.get("trusted_leaf") is not True:
+        idx = _radio("Experimental remote worker: confirm that this profile is dedicated, restricted, "
+                     "has no nested delegation or unlisted MCP tools, and preserves human approvals.",
+                     ["Cancel", "Confirm trusted restricted leaf"], selected=0)
+        if idx != 1:
+            return None
+    return {"peer": peer, "profile": profile, "trusted_leaf": True}
 
 
 def _pick_model(provider: str, models: list[str], current: str) -> str:

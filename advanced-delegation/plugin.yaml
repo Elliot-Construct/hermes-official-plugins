@@ -5,11 +5,12 @@ version: 1.2.1
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/advanced-delegation
 description: >
-  Two extra delegation modes for delegate_task. Model routes
+  Three extra delegation modes for delegate_task. Model routes
   (delegation.backend: model_map): the agent picks a named model route per
   subagent from a list you define. Profile routes
   (delegation.backend: profile_routes): the agent runs a subagent as one of
-  your Hermes profiles. Set up with `hermes delegation config`; switch modes
+  your Hermes profiles. Unified Fleet Routes (delegation.backend: fleet_map)
+  combines model, local profile and experimental remote peer destinations. Set up with `hermes delegation config`; switch modes
   in a chat with /delegation. Only route names and descriptions reach the
   model. Bundles the model-routing skill (pick the cheapest route that
   passes, with a local outcome ledger). Needs a Hermes core with pluggable
