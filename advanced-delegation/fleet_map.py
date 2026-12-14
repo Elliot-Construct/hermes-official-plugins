@@ -118,11 +118,16 @@ class FleetMapDelegationProvider(DelegationProvider):
         if route.get("peer"):
             try:
                 from hermes_constants import get_hermes_home
+                from agent.delegation_provider import ROUTE_KEYS
                 from pathlib import Path
+                required = {"base_url", "model", "api_mode", "api_key", "fallback_providers"}
+                if not required.issubset(ROUTE_KEYS):
+                    raise Refused("This Hermes version cannot pin a remote proxy route without fallback")
                 target = resolve_target(route["peer"], route["profile"])
                 resolved = self.proxy.route(target, task.get("goal"), Path(get_hermes_home()) /
                                             "fleet-delegation-receipts",
-                                            settings.get("remote_timeout_seconds", 300))
+                                            settings.get("remote_timeout_seconds", 300),
+                                            context=task.get("context"))
             except Refused as exc:
                 raise DelegationRouteError(str(exc)) from None
             except (OSError, ValueError, ImportError):

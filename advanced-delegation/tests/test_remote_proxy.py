@@ -74,7 +74,7 @@ def gateway(*, tools=("terminal",), durable=True, lose_admission=False, terminal
 
 def task(text="inspect repository", *, stream=False):
     return {"model": MODEL, "messages": [{"role": "system", "content": "PRIVATE SYSTEM"},
-              {"role": "user", "content": text}], "tools": [{"type": "function", "function": {"name": "terminal"}}],
+              {"role": "user", "content": text}], "tools": [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object", "properties": {}}}}],
               "stream": stream, "stream_options": {"include_usage": True}}
 
 
@@ -146,3 +146,84 @@ def test_timeout_requests_stop_and_records_confirmed_state(tmp_path):
 def test_refuses_insecure_or_credentialed_url(url):
     with pytest.raises(Refused):
         Target.resolve("test", "worker", url, "key")
+
+
+def test_only_explicit_goal_and_context_cross_peer_boundary(tmp_path):
+    with gateway() as (target, state):
+        ticket = Ticket(target, "inspect repository", tmp_path, 2, context="Explicit brief")
+        with pytest.raises(Refused):
+            ticket.execute(task("CONTEXT:\nImplicit private workspace note\n\nTASK:\ninspect repository"))
+        assert not state["posts"]
+        brief = "CONTEXT:\nExplicit brief\n\nTASK:\ninspect repository"
+        assert ticket.execute(task(brief))["output"] == "remote result"
+        assert state["posts"][0][1]["input"] == brief
+
+
+def test_unstarted_tickets_expire_without_admission(tmp_path):
+    import time
+    with gateway() as (target, state):
+        proxy = RemoteProxy()
+        try:
+            first = proxy.route(target, "inspect repository", tmp_path)
+            old = next(iter(proxy.tickets.values()))
+            old.created = time.time() - 3601
+            second = proxy.route(target, "inspect repository", tmp_path)
+            assert first != second and len(proxy.tickets) == 1
+            assert not state["posts"]
+        finally:
+            proxy.close()
+
+
+def test_operator_can_reconcile_and_stop_only_original_target(tmp_path):
+    from advanced_delegation_plugin.fleet_admin import list_receipts, remote_control
+    with gateway(terminal=False) as (target, state):
+        ticket = Ticket(target, "inspect repository", tmp_path, 2)
+        ticket.run_id = "run_one"
+        ticket.record("running")
+        assert list_receipts(tmp_path)[0]["ticket"] == ticket.identity
+        resolve = lambda *_: target
+        assert remote_control(tmp_path, ticket.identity, resolver=resolve)["remote_status"] == "running"
+        different = Target.resolve("test", "worker", "https://other.example", "peer-secret")
+        with pytest.raises(Refused, match="destination changed"):
+            remote_control(tmp_path, ticket.identity, stop=True, resolver=lambda *_: different)
+        assert not state["stops"]
+        stopped = remote_control(tmp_path, ticket.identity, stop=True, resolver=resolve)
+        assert stopped["remote_status"] == "cancelled" and stopped["termination_confirmed"]
+        assert len(state["stops"]) == 1
+        assert "peer-secret" not in json.dumps(stopped)
+
+
+def test_unknown_admission_does_not_replay(tmp_path):
+    from advanced_delegation_plugin.fleet_admin import remote_control
+    with gateway() as (target, state):
+        ticket = Ticket(target, "inspect repository", tmp_path, 2)
+        ticket.record("admission_unknown")
+        with pytest.raises(Refused, match="No confirmed remote run ID"):
+            remote_control(tmp_path, ticket.identity, stop=True, resolver=lambda *_: target)
+        assert not state["posts"] and not state["stops"]
+
+
+def test_core_resolves_proxy_to_native_openai_client(tmp_path):
+    # The full plugin CI installs real Hermes. This exercises the actual core route
+    # resolver and the OpenAI SDK against the loopback endpoint, not a mock client.
+    pytest.importorskip("agent.delegation_provider")
+    from agent.subagents.routes import _resolve_route
+    from types import SimpleNamespace
+    from openai import OpenAI
+    with gateway() as (target, state):
+        proxy = RemoteProxy()
+        try:
+            route = proxy.route(target, "inspect repository", tmp_path)
+            native = _resolve_route(route, SimpleNamespace(request_overrides={}), "fleet_map")
+            creds = native.creds
+            assert creds["model"] == MODEL
+            assert creds["base_url"] == route["base_url"]
+            assert creds["api_key"] == route["api_key"]
+            assert native.routing_cfg["fallback_providers"] == []
+            with OpenAI(base_url=creds["base_url"], api_key=creds["api_key"], max_retries=0) as client:
+                response = client.chat.completions.create(model=MODEL, messages=task()["messages"],
+                    tools=task()["tools"])
+                assert response.choices[0].message.content == "remote result"
+            assert len(state["posts"]) == 1
+        finally:
+            proxy.close()

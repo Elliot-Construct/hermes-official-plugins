@@ -67,6 +67,11 @@ class Target:
             raise Refused("Missing or invalid peer credential; configure the destination profile key")
         return cls(peer, profile, url.rstrip("/") + "/p/" + quote(profile, safe=""), key)
 
+    @property
+    def identity(self):
+        # Bind reconciliation to the original configured destination, without persisting a URL or key.
+        return hashlib.sha256(self.base.encode()).hexdigest()
+
     def request(self, path, method="GET", body=None, admission=None):
         headers = {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"}
         if admission:
@@ -137,6 +142,7 @@ class Ticket:
     goal: str
     directory: Path
     timeout: float
+    context: str | None = field(default=None, repr=False)
     identity: str = field(default_factory=lambda: secrets.token_hex(24))
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -152,7 +158,8 @@ class Ticket:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         data = {"ticket": self.identity, "peer": self.target.peer, "profile": self.target.profile,
                 "session_id": "fleet-" + self.identity, "idempotency_key": "fleet-" + self.identity,
-                "run_id": self.run_id, "state": state, "updated": time.time(), "payload_sha256": self.digest}
+                "run_id": self.run_id, "state": state, "updated": time.time(), "payload_sha256": self.digest,
+                "target_sha256": self.target.identity}
         final = self.directory / (self.identity + ".json")
         temp = self.directory / (self.identity + ".tmp")
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -162,26 +169,38 @@ class Ticket:
             os.fsync(f.fileno())
         os.replace(temp, final)
 
+    def _record_best_effort(self, state):
+        try:
+            self.record(state)
+        except OSError:
+            # Losing the local receipt must never prevent a remote stop request.
+            self.state = state
+
     def stop(self):
         if not self.run_id:
-            self.record("admission_unknown" if self.digest else "cancelled_before_admission")
+            self._record_best_effort("admission_unknown" if self.digest else "cancelled_before_admission")
             return
-        self.record("cancel_requested")
+        self._record_best_effort("cancel_requested")
         try:
             path = "/v1/runs/" + quote(self.run_id, safe="")
             self.target.request(path + "/stop", "POST", {})
-            status = self.target.request(path).get("status")
-            self.record(status if status in _TERMINAL else "cancel_requested")
+            status = self.target.request(path)
+            if status.get("run_id") != self.run_id:
+                raise Refused("Peer returned a different run identity")
+            state = status.get("status")
+            self._record_best_effort(state if state in _TERMINAL else "cancel_requested")
         except Refused:
-            self.record("cancel_unknown")
+            self._record_best_effort("cancel_unknown")
 
     def execute(self, request, connected=lambda: True, heartbeat=lambda: None):
         text, tools = _brief(request)
-        # Only the exact initial task may be sent. Never let a local correction,
-        # continuation, auxiliary LLM call or tool-result turn become new work.
-        if self.goal not in text:
-            raise Refused("Request does not contain the configured task goal")
-        payload = {"input": text, "session_id": "fleet-" + self.identity}
+        # Reconstruct only the explicit goal and context passed by the native provider
+        # contract, using core's child_task_message format. Do not forward extra local
+        # worktree notes, attachment paths, output-schema retries, or auxiliary turns.
+        brief = f"CONTEXT:\n{self.context}\n\nTASK:\n{self.goal}" if self.context and self.context.strip() else self.goal
+        if text.strip() != brief.strip():
+            raise Refused("Remote proxy only accepts the original text task and explicit context")
+        payload = {"input": brief, "session_id": "fleet-" + self.identity}
         digest = hashlib.sha256(json.dumps([payload, sorted(tools)], sort_keys=True).encode()).hexdigest()
         with self.lock:
             if self.digest is not None and self.digest != digest:
@@ -219,6 +238,8 @@ class Ticket:
                         heartbeat()
                         time.sleep(1)
                         continue
+                    if status.get("run_id") != run_id:
+                        raise Refused("Peer returned a different run identity")
                     state = status.get("status")
                     if state == "completed":
                         if not isinstance(status.get("output"), str) or not status["output"].strip():
@@ -353,23 +374,29 @@ class RemoteProxy:
         with self.lock:
             return self.tickets.get(identity)
 
-    def route(self, target, goal, directory, timeout=300):
+    def route(self, target, goal, directory, timeout=300, *, context=None):
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 65536:
             raise Refused("Invalid task goal")
+        if context is not None and (not isinstance(context, str) or len(context.encode()) > _LIMIT // 2):
+            raise Refused("Invalid or oversized task context")
         if type(timeout) not in (int, float) or not 1 <= timeout <= 600:
             raise Refused("Remote timeout must be between 1 and 600 seconds")
         with self.lock:
             if self.closed:
                 raise Refused("Remote proxy is unloaded")
             now = time.time()
-            self.tickets = {k: v for k, v in self.tickets.items() if v.state not in _TERMINAL or now - v.created < 3600}
+            # Receipts survive eviction; abandoned tickets which never reached the
+            # gateway must not permanently exhaust the in-process capacity.
+            idle_states = _TERMINAL | {"new", "cancelled_before_admission", "admission_unknown", "cancel_unknown", "cancel_requested"}
+            self.tickets = {k: v for k, v in self.tickets.items()
+                            if v.state not in idle_states or v.lock.locked() or now - v.created < 3600}
             if len(self.tickets) >= 128:
                 raise Refused("Remote proxy capacity reached; inspect outstanding task receipts")
             if self.server is None:
                 self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
                 self.server.proxy = self
                 threading.Thread(target=self.server.serve_forever, name="fleet-proxy", daemon=True).start()
-            ticket = Ticket(target, goal, Path(directory), timeout)
+            ticket = Ticket(target, goal, Path(directory), timeout, context=context)
             self.tickets[ticket.identity] = ticket
             port = self.server.server_address[1]
         return {"base_url": f"http://127.0.0.1:{port}/{ticket.identity}/v1", "model": MODEL,

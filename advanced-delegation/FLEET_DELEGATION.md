@@ -21,7 +21,8 @@ authenticated OpenAI-compatible loopback endpoint. The plugin runs this adapter
 in-process/on the gateway host; it is not a new remote daemon and performs no
 LLM inference. The adapter calls the target's native Runs API using its own
 profile-specific credential, makes a fresh API session and sends only the
-child's text task turn (not the local system prompt or tool definitions).
+explicit task goal and context (not the local system prompt, tool definitions,
+worktree notes or attachment paths). A changed child brief is refused.
 The returned text and usage become a normal completion. No Hermes core source
 changes, registry overrides or monkey-patches are needed for this prototype.
 
@@ -100,15 +101,25 @@ does not prove absence of all implicit, dynamic or MCP tools. The operator must
 restrict the dedicated worker independently. Catalog preflight is a secondary
 check, not a security boundary. Parent/destination dynamic policy intersection,
 delegation depth/budgets, human approval relaying, remote progress/steering,
-multimodal input, schema correction/continuation, exact billing attribution,
+multimodal input, structured output/continuation, exact billing attribution,
 and distributed restart/recovery are not implemented. No model overrides are
 sent to the remote run. Remote approval or unknown statuses are refused, never
 auto-approved. A socket close requests stop; it does not guarantee termination.
 
 Each task has a local receipt in HERMES_HOME/fleet-delegation-receipts containing
 a task identity, target peer/profile, admission key, remote run ID (if known),
-state and payload digest. No remote key or task text is persisted by this
-receipt. If admission is uncertain or the proxy process is lost, reconcile
+state, endpoint fingerprint and payload digest. No remote key or task text is
+persisted by this receipt. Operator-only recovery commands:
+
+    hermes delegation fleet list
+    hermes delegation fleet status TICKET
+    hermes delegation fleet stop TICKET
+
+These use the registered peer and verify the original endpoint fingerprint and
+run ID. They do not register model tools or replay uncertain admissions. A stop
+request is not a confirmed termination; inspect remote_status and
+termination_confirmed. Receipts without a run ID or endpoint fingerprint require
+manual reconciliation. If admission is uncertain or the proxy process is lost, reconcile
 with the target gateway and its logs; do not spawn a replacement automatically.
 A stop request and a confirmed terminal state are distinguished. A retry of a
 changed prompt on the same ticket is refused.

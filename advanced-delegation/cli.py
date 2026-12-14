@@ -50,12 +50,21 @@ def setup_parser(parser) -> None:
     rename = commands.add_parser("rename", help="Rename a preset")
     rename.add_argument("name", metavar="OLD")
     rename.add_argument("new_name", metavar="NEW")
+    fleet = sub.add_parser("fleet", help="Inspect or stop a previously admitted remote run")
+    fleet_commands = fleet.add_subparsers(dest="fleet_command", metavar="<command>")
+    fleet_commands.add_parser("list", help="List local remote-run receipts")
+    for command in ("status", "stop"):
+        action = fleet_commands.add_parser(command, help=f"{command.capitalize()} a known remote run")
+        action.add_argument("ticket", metavar="TICKET")
     parser.set_defaults(func=handle)
 
 
 def handle(args) -> int:
     if getattr(args, "delegation_command", None) == "preset":
         return _handle_preset(args)
+    if getattr(args, "delegation_command", None) == "fleet":
+        from .fleet_admin import handle
+        return handle(args)
     if getattr(args, "delegation_command", None) != "config":
         print("usage: hermes delegation config [--show]")
         return 0

@@ -50,13 +50,13 @@ def test_remote_route_uses_only_proxy_and_trusted_configuration(provider, monkey
     def resolve(peer, profile):
         seen.append((peer, profile))
         return target
-    def proxy_route(t, goal, path, timeout):
-        assert t is target and goal == "g"
+    def proxy_route(t, goal, path, timeout, *, context=None):
+        assert t is target and goal == "g" and context == "explicit context"
         return {"model": "hermes-fleet-worker", "base_url": "http://127.0.0.1:1/v1",
                 "api_key": "local-ticket", "fallback_providers": []}
     monkeypatch.setattr(fleet_map, "resolve_target", resolve)
     monkeypatch.setattr(provider.proxy, "route", proxy_route)
-    result = provider.route_task({"option": "research", "goal": "g"}, config())
+    result = provider.route_task({"option": "research", "goal": "g", "context": "explicit context"}, config())
     assert seen == [("remote-host", "remote-worker")]
     assert result["label"] == "research" and result["fallback_providers"] == []
     assert "profile" not in result and "peer" not in result
